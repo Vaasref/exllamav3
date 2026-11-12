@@ -219,6 +219,7 @@ def run_verification(job, logits, proposals):
     gen.draft_model = gen.draft_calibrator = gen.recurrent_cache = None
     gen.record_draft_stats = True
     gen.daddy_draft_buffer = None
+    gen.draft_sample_pinned = torch.empty((32, max(logits.shape[1], 8)), dtype=torch.long)
     gen.sparse_head = None
     def stage_arena(rows, width, with_positions):
         host = torch.zeros(rows * width + rows * (2 if with_positions else 1), dtype=torch.int32)
