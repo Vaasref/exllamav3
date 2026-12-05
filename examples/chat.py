@@ -484,12 +484,19 @@ def main(args):
 
         # Tokenize context and trim from head if too long
         def get_input_ids(_prefix):
-            frm_context = prompt_format.format(system_prompt, context, think)
-            if _prefix:
-                frm_context += prefix
-            elif think and prompt_format.thinktag()[0] is not None and prompt_format.inject_thinktag():
-                frm_context += prompt_format.thinktag()[0]
-            ids_ = tokenizer.encode(frm_context, add_bos = add_bos, encode_special_tokens = True)
+            if isinstance(prompt_format, PromptFormat_qwen4):
+                ids_ = torch.tensor([prompt_format.format_ids(
+                    tokenizer, system_prompt, context, think,
+                    prefix = _prefix,
+                    inject_thinktag = not _prefix and think and prompt_format.inject_thinktag(),
+                )], dtype = torch.long)
+            else:
+                frm_context = prompt_format.format(system_prompt, context, think)
+                if _prefix:
+                    frm_context += _prefix
+                elif think and prompt_format.thinktag()[0] is not None and prompt_format.inject_thinktag():
+                    frm_context += prompt_format.thinktag()[0]
+                ids_ = tokenizer.encode(frm_context, add_bos = add_bos, encode_special_tokens = True)
             exp_len_ = ids_.shape[-1] + max_response_tokens + 1
             return ids_, exp_len_
 
@@ -529,6 +536,7 @@ def main(args):
             token_healing = enable_healing,
             return_logits = save_probs > 0,
             stop_on_loop = True,
+            decode_special_tokens = prompt_format.decode_special_tokens(),
             identifier = n,
         ) for n in range(num_completions)]
         generator.enqueue(jobs)

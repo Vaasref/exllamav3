@@ -4,6 +4,7 @@ import os
 import torch
 
 from ..modules.attn import prepare_for_attn
+from ..modules.hyperconnections import hc_flush
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.memory import (
     set_memory_fraction_reserve,
@@ -478,16 +479,26 @@ class Model_LSMixin(ABC):
 
     def run_section(self, x: torch.Tensor, params: dict, a: int, b: int, prefill: bool) -> torch.Tensor:
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
+        from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
         if prefill:
-            for module, instance, idx in mods[a : b]:
+            for i in range(a, b):
+                module, instance, idx = mods[i]
                 params["layer_instance"] = instance
                 params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
                 x = module.prepare_for_device(x, params)
+                # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                nxt = mods[i + 1][0] if i + 1 < b else None
+                params["resid_defer"] = (
+                    type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                )
                 x = module.forward(x, params)
+            params.pop("resid_defer", None)
+            pending = params.pop("resid_pending", None)
+            if pending is not None:
+                x += pending
             return x
 
-        from ..modules.transformer import TransformerBlock
         for i in range(a, b):
             module, instance, idx = mods[i]
             params["layer_instance"] = instance
@@ -495,7 +506,7 @@ class Model_LSMixin(ABC):
                 x = x[..., -num:, :].contiguous()
             x = module.prepare_for_device(x, params)
             # A block may leave its final residual add to the next block's input norm (same device)
-            nxt = mods[i + 1][0] if i + 1 < len(mods) else None
+            nxt = mods[i + 1][0] if i + 1 < b else None
             params["resid_defer"] = (
                 type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
             )
@@ -511,6 +522,7 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         self.run_section(x, params, 0, self.last_kv_end, True)
+        hc_flush(params)
         del params["prefill"]
         return None
 
@@ -523,6 +535,7 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+        hc_flush(params)
         params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
         if pending is not None:
