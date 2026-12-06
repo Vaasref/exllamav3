@@ -200,19 +200,20 @@ int exl3_gemm_gr
     }
 
 #if defined(USE_ROCM)
-    // RDNA: m = 1..8 take the multi-row fdot2 GEMV (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
+    // RDNA: m = 1..8 take a small-m fdot2 GEMV (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
     // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
     if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
         && (!half_k || exl3_rocm_half_gemv_enabled()))
     {
-        if (exl3_gemv_multirow_try_launch
+        int gemv = exl3_gemv_small_m_try_launch
         (
             A_ptr, B_ptr, C_ptr, suh_ptr, (half*) A_had_ptr, svh_ptr,
             size_m, size_k, size_n, half_k ? EXL3_HALF_BITS(K) : K, cb, c_fp32, device, stream, graph
-        ))
+        );
+        if (gemv)
         {
             cuda_check(cudaPeekAtLastError());
-            return 92;
+            return gemv;
         }
     }
 #endif
@@ -291,7 +292,7 @@ int exl3_gemm_gr
         // The RDNA GEMV's eager form records no graph sites; under capture its graph form hosts them
         if (graph)
         {
-            if (!half_k && exl3_gemv_graph_try_launch
+            if (!half_k && exl3_gemv_fused_try_launch
             (
                 A_ptr, B_ptr, C_ptr, suh_ptr, (half*) A_had_ptr, svh_ptr,
                 size_m, size_k, size_n, K, cb, c_fp32, device, stream, graph

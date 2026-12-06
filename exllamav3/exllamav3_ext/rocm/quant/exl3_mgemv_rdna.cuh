@@ -59,7 +59,7 @@ struct Exl3GemvGraphParams
     int seg_counters[EXL3_GEMV_SEG_COUNTERS];
 };
 
-bool exl3_gemv_graph_try_launch
+bool exl3_gemv_fused_try_launch
 (
     const half* A_ptr,
     const uint16_t* B_ptr,
@@ -75,7 +75,8 @@ bool exl3_gemv_graph_try_launch
     bool c_fp32,
     int device,
     cudaStream_t stream,
-    Graph* graph
+    Graph* graph,
+    int* seg_counters = nullptr  // optional existing workspace for the fused output rotation
 );
 
 // Defined in exl3_gemv_rdna.cu; the EXL3_GEMV_SPLITK kill switch, re-read per

@@ -4,9 +4,8 @@
 // Multi-row GEMV for RDNA, m = 2..8 -- host interface
 // =============================================================================
 //
-// See exl3_gemv_multirow_rdna.cu for the design. Both entry points return
-// false, having launched nothing, when the call must fall through to the
-// cooperative GEMM / mgemm.
+// See exl3_gemv_multirow_rdna.cu for the design. A zero return leaves
+// the launch to the caller's remaining GEMM / mgemm candidates.
 
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -32,7 +31,8 @@ void exl3_gemv_multirow_prewarm(int device);
 
 // Single matrix: the exl3_gemm contract (A m x K, B trellis, C m x N, suh,
 // A_had scratch of m x K, svh). Records the six GP_gemm_* sites when graph.
-bool exl3_gemv_multirow_try_launch
+// Returns the selected dispatch ID (91 fused single-row, 92 multi-row), or zero.
+int exl3_gemv_small_m_try_launch
 (
     const half* A_ptr,
     const uint16_t* B_ptr,

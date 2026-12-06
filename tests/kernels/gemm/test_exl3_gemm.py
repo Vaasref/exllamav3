@@ -50,14 +50,16 @@ def test_gemm_matches_reconstruct(device, codebook, K, m):
 
 
 @pytest.mark.parametrize("K", [2, 4])
+@pytest.mark.parametrize("m", [1, 16])
 @torch.inference_mode()
-def test_gemm_deterministic(device, K):
+def test_gemm_deterministic(device, K, m):
     """
     Repeat launches must be bit-identical. The sm_75 cp.async fallback relies on the pipeline's existing
     __syncthreads() for ordering; if that assumption were wrong, the result would be a race and would show up
     here as run-to-run variation rather than as a wrong-but-stable answer.
     """
-    k, n, m = 512, 512, 16
+    # The single-row fused GEMV reuses its output-rotation counters between launches.
+    k, n = 512, 512
     gen = generator(7)
     w = rand_linear(k, n, K, gen, device)
     A = (torch.randn((m, k), generator = gen) * 0.5).half().to(device)

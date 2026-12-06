@@ -62,6 +62,7 @@
 #include "exl3_mgemv_rdna.cuh"
 #include "exl3_gemv_kernel_rdna.cuh"
 #include "exl3_gemv_multirow_rdna.cuh"
+#include "exl3_gemv_tuning_rdna3.cuh"
 
 #include <cstdlib>
 #include <mutex>
@@ -74,13 +75,9 @@ int exl3_gemv_max_m()
     return v < 1 ? 1 : (v > 8 ? 8 : v);
 }
 
-// m == 1 goes through this structure too, with a row tile of 1 -- rows read
-// from L2, no rotated row in LDS -- ahead of the fused m == 1 kernels
-// (EXL3_GEMV_MR_M1=0 restores those): the fused kernels' LDS prologue costs
-// occupancy, which outweighs the saved launch. Logits are bit-identical
-// either way. The fused kernels keep the weighted-reduce MoE down projection
-// (this path declines weights) and lm_head-scale widths (the m == 1 single-warp form; leaving them there
-// keeps the two routes bit-identical where both split K).
+// Allow the small-m dispatcher to handle a single row. An explicit 1 selects
+// the multi-row form with a row tile of 1; 0 leaves it to the legacy dispatch.
+// The automatic choice also considers the cost of a separate input rotation.
 static bool exl3_gemv_mr_m1_enabled()
 {
     const char* env = std::getenv("EXL3_GEMV_MR_M1");
@@ -750,7 +747,7 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
         case EXL3_HALF_BITS(3): LAUNCH_MR_CB(EXL3_HALF_BITS(3), 2, kernel_name, __VA_ARGS__); break; \
     }
 
-bool exl3_gemv_multirow_try_launch
+int exl3_gemv_small_m_try_launch
 (
     const half* A_ptr,
     const uint16_t* B_ptr,
@@ -769,13 +766,21 @@ bool exl3_gemv_multirow_try_launch
     Graph* graph
 )
 {
-    if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
-    if (!exl3_gemv_mr_k_ok(K, cb)) return false;
-    if (size_k % 128 || size_n % 128) return false;
-    if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
-    if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
+    if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return 0;
+    if (!exl3_gemv_mr_k_ok(K, cb)) return 0;
+    if (size_k % 128 || size_n % 128) return 0;
+    if (!suh_ptr || !A_had_ptr || !svh_ptr) return 0;
+    if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return 0;
     Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, graph == nullptr);
-    if (!pb) return false;
+    if (!pb) return 0;
+
+    // Keep explicit path and N-tiling overrides on the multi-row implementation.
+    if (K <= 8 && exl3_rdna3::prefer_fused_gemv(size_m, size_k, size_n) &&
+        !std::getenv("EXL3_GEMV_MR_M1") && !std::getenv("EXL3_GEMV_TILES_T") &&
+        exl3_gemv_splitk_enabled() && exl3_gemv_fuse_out_enabled() &&
+        exl3_gemv_fused_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                   size_m, size_k, size_n, K, cb, c_fp32, device, stream, graph, pb->seg_counters))
+        return 91;
 
     // 1. Rotation + patch sites
     {
@@ -811,7 +816,7 @@ bool exl3_gemv_multirow_try_launch
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
         LAUNCH_MR(exl3_gemv_mr_dot_single, pb, size_k, size_n, size_m, core, tpb)
     }
-    return true;
+    return 92;
 }
 
 bool exl3_mgemv_multirow_try_launch

@@ -38,6 +38,7 @@
 #include "exl3_gemv_kernel_rdna.cuh"
 #include "exl3_mgemv_rdna.cuh"
 #include "exl3_gemv_multirow_rdna.cuh"
+#include "exl3_gemv_tuning_rdna3.cuh"
 
 #include <cstdlib>
 #include <mutex>
@@ -197,7 +198,7 @@ int exl3_gemv_splitk_warps(int k_tiles, int n_tiles, int bszm)
         if (w == 4 || w == 8 || w == 16) return w;
     }
     int blocks = n_tiles * (bszm > 0 ? bszm : 1);
-    if (k_tiles <= 128) return 4;
+    if (k_tiles <= 128) return exl3_rdna3::short_k_warps(k_tiles, blocks);
     if (blocks >= 1024) return 4;
     if (blocks < 128 || k_tiles >= 1024) return 16;
     return 8;
@@ -500,33 +501,14 @@ void exl3_gemv
 }
 
 // =============================================================================
-// Graph-captured GEMV
+// Fused single-row GEMV
 // =============================================================================
 //
-// The plain-launch GEMV above is declined while a graph is capturing, because
-// exl3_gemm's six recorded parameter sites (A, B_trellis, C, suh, A_had, svh)
-// have no home on a 5-argument kernel. This section gives them one, using the
-// pattern proven by the multi-matrix path (exl3_mgemv_rdna.cu): a prologue
-// kernel that takes all six as ordinary arguments -- so it is the single node
-// Graph::launch() patches -- performs the input rotation, and republishes the
-// four pointers the downstream kernels need (B, C, A_had, svh) through a
-// per-device Exl3GemvGraphParams block. Graph::launch() patches ONE site per
-// caller params entry, so spreading the six GP ids across three kernels
-// would leave the later copies stale; the republish is what makes a multi-kernel node sequence patchable at all.
-//
-// This path requires all three transform tensors (suh, A_had, svh). EXL3
-// quant linears always carry su/sv, so nothing real is excluded. Kill switch:
-// EXL3_GEMV_GRAPH=0 (the routing site also honours EXL3_GEMV=0/1/2 exactly
-// like the non-graph path).
-//
-// Since the launch-count fusion (see the kernels below) the
-// prologue kernel is gone: the dot kernel itself hosts the six patch sites,
-// rotates the input in its prologue and the output in its epilogue, so this
-// path is ONE launch per call. The parameter block survives for the fallback
-// output kernel (EXL3_GEMV_FUSE_OUT=0) and for the epilogue's arrival
-// counters. The paragraph above describes the three-kernel form the fusion
-// replaced; the patch-site reasoning in it still holds, with "the dot kernel"
-// for "the prologue".
+// The dot kernel rotates the input in LDS and the output in its epilogue.
+// It hosts all six graph patch sites (A, B, C, suh, A_had, svh), so the same
+// kernel works eagerly and under Graph::launch(). Its workspace holds the
+// epilogue's arrival counters and the pointers for a separate output rotation
+// when EXL3_GEMV_FUSE_OUT=0 or the output is too wide for those counters.
 
 static bool exl3_gemv_graph_enabled()
 {
@@ -601,13 +583,14 @@ void exl3_gemv_graph_dot_kernel
     half* __restrict__ A_had,          // 4: GP_gemm_A_had (patch host only)
     const half* __restrict__ svh,      // 5: GP_gemm_B_svh
     Exl3GemvGraphParams* __restrict__ pb,
+    int* __restrict__ seg_counters,
     const int size_k,
     const int size_n,
     const int core,
     const bool fuse_out
 )
 {
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    if (!fuse_out && blockIdx.x == 0 && threadIdx.x == 0)
     {
         pb->B = B;
         pb->C = C;
@@ -642,7 +625,7 @@ void exl3_gemv_graph_dot_kernel
         exl3_gemv_fused_epilogue<c_fp32>
         (
             accum, C, 0, size_n, tile_n, lane, svh, 0.088388347648f,  // 1/sqrt(128)
-            pb->seg_counters + tile_n / 8, nullptr, 0, 1
+            seg_counters + tile_n / 8, nullptr, 0, 1
         );
     else if (lane < 16)
     {
@@ -667,13 +650,14 @@ void exl3_gemv_graph_dot_kernel_splitk
     half* __restrict__ A_had,          // 4: GP_gemm_A_had (patch host only)
     const half* __restrict__ svh,      // 5: GP_gemm_B_svh
     Exl3GemvGraphParams* __restrict__ pb,
+    int* __restrict__ seg_counters,
     const int size_k,
     const int size_n,
     const int core,
     const bool fuse_out
 )
 {
-    if (blockIdx.x == 0 && threadIdx.x == 0)
+    if (!fuse_out && blockIdx.x == 0 && threadIdx.x == 0)
     {
         pb->B = B;
         pb->C = C;
@@ -709,7 +693,7 @@ void exl3_gemv_graph_dot_kernel_splitk
         exl3_gemv_fused_epilogue<c_fp32>
         (
             accum, C, 0, size_n, tile_n, lane, svh, 0.088388347648f,  // 1/sqrt(128)
-            pb->seg_counters + tile_n / 8, nullptr, 0, 1
+            seg_counters + tile_n / 8, nullptr, 0, 1
         );
     else if (lane < 16)
     {
@@ -766,7 +750,7 @@ static void exl3_gemv_graph_record_sites(Graph* graph, void* k)
     graph->record_param(k, GP_end, 0);
 }
 
-bool exl3_gemv_graph_try_launch
+bool exl3_gemv_fused_try_launch
 (
     const half* A_ptr,
     const uint16_t* B_ptr,
@@ -782,7 +766,8 @@ bool exl3_gemv_graph_try_launch
     bool c_fp32,
     int device,
     cudaStream_t stream,
-    Graph* graph
+    Graph* graph,
+    int* seg_counters
 )
 {
     if (size_m != 1) return false;
@@ -795,15 +780,19 @@ bool exl3_gemv_graph_try_launch
     if (mode != 2 && !exl3_gemv_rdna_pays(size_k, size_n)) return false;
     if (!exl3_gemv_graph_enabled()) return false;
 
-    // Never allocate here: this function only runs during capture, where
-    // hipMalloc would invalidate the graph. Cold block -> cooperative kernel.
-    Exl3GemvGraphParams* pb = exl3_gemv_graph_param_block(device, false);
-    if (!pb) return false;
-
     // Fused output epilogue unless switched off or the segment counters would
     // not fit this width (lm_head-scale outputs fit: 100352 / 128 = 784)
     const bool fuse_out = exl3_gemv_fuse_out_enabled()
         && size_n / 128 <= EXL3_GEMV_SEG_COUNTERS;
+    // The small-m path already owns zeroed segment counters. A separate output
+    // kernel also needs the patched C and svh pointers from the dot kernel.
+    Exl3GemvGraphParams* pb = nullptr;
+    if (!seg_counters || !fuse_out)
+    {
+        pb = exl3_gemv_graph_param_block(device, false);
+        if (!pb) return false;
+        seg_counters = pb->seg_counters;
+    }
 
     // 1. GEMV, with the input rotation as its prologue and the output rotation
     //    as its epilogue -- same wave selection and split-K rule as the
@@ -832,7 +821,7 @@ bool exl3_gemv_graph_try_launch
                 hipLaunchKernelGGL( \
                     (kernel_name<bits_val, true, codebook, warps>), \
                     dim3(num_blocks), dim3(warps * 32), smem, stream, \
-                    A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr, pb, \
+                    A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr, pb, seg_counters, \
                     size_k, size_n, lds_core, fuse_out); \
                 if (graph) exl3_gemv_graph_record_sites(graph, \
                     (void*) &kernel_name<bits_val, true, codebook, warps>); \
@@ -840,7 +829,7 @@ bool exl3_gemv_graph_try_launch
                 hipLaunchKernelGGL( \
                     (kernel_name<bits_val, false, codebook, warps>), \
                     dim3(num_blocks), dim3(warps * 32), smem, stream, \
-                    A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr, pb, \
+                    A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr, pb, seg_counters, \
                     size_k, size_n, lds_core, fuse_out); \
                 if (graph) exl3_gemv_graph_record_sites(graph, \
                     (void*) &kernel_name<bits_val, false, codebook, warps>); \
