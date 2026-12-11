@@ -167,7 +167,12 @@ class Config(ABC):
             self.config_dict = {**self.config_dict[config_key], **self.config_dict}
 
         # Collect all .safetensors files in directory
-        self.stc = SafetensorsCollection(directory, kwargs.get("load_method"), self.get_tensor_name_fixes())
+        self.stc = SafetensorsCollection(directory, kwargs.get("load_method"), self.get_tensor_name_fixes(),
+                                        blora=kwargs.get("blora"))
+        if self.stc._blora_view is not None:
+            self._blora_view = self.stc._blora_view
+            self._blora_source = os.path.abspath(directory)
+            self.directory = self.stc.directory
 
         # Standard params, vocab
         self.bos_token_id = self.read_cfg(int, ["bos_token_id", "text_config->bos_token_id"], None)
@@ -267,12 +272,15 @@ class Config(ABC):
 
     @staticmethod
     # def from_directory(directory: str, arch_override: str | None = None, **kwargs) -> Config:
-    def from_directory(directory: str, **kwargs) -> Config:
+    def from_directory(directory: str, *, blora=None, **kwargs) -> Config:
         """
         Create config from the specified directory if it contains a HF model of a supported architecture
 
         :param directory:
             Directory containing model files
+
+        :param blora:
+            Path to a BLoRA patch. None discovers local sidecars. False loads base weights.
 
         :param kwargs:
             load_method:
@@ -297,8 +305,21 @@ class Config(ABC):
 
         arch_def = architectures[arch]
         config_class = arch_def["config_class"]
-        # config = config_class(directory, arch_override = arch_override, **kwargs)
-        config = config_class(directory, **kwargs)
+        from ..blora.checkpoint import resolve_model_source
+
+        resolved, view = resolve_model_source(directory, blora)
+        if view is None:
+            if blora is False:
+                return config_class(directory, blora=False, **kwargs)
+            return config_class(directory, **kwargs)
+
+        try:
+            config = config_class(resolved, **kwargs)
+        except BaseException:
+            view.cleanup()
+            raise
+        config._blora_view = view
+        config._blora_source = os.path.abspath(directory)
         return config
 
 

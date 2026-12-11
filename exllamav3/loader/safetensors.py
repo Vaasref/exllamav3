@@ -398,6 +398,8 @@ class SafetensorsCollection:
         directory: str,
         load_method: str | None = None,
         tensor_name_fixes: dict | None = None,
+        *,
+        blora=None,
     ):
         """
         Scan directory for .safetensors files and build collection, preparing to load tensors indexed by key.
@@ -408,9 +410,15 @@ class SafetensorsCollection:
         :param load_method:
             - "mt_fread": multithreaded C++ loader using fread
             - "python": use fp.seek() and fp.read() to load tensor data via bytearray and torch.frombuffer
-        """
 
-        self.directory = directory
+        :param blora:
+            Explicit patch path, None for automatic sidecars, or False for base weights.
+        """
+        from ..blora.checkpoint import resolve_model_source
+
+        self.directory, self._blora_view = resolve_model_source(directory, blora)
+        self._autoload_blora = blora is not False
+        self._additional_blora_views = []
         self.tensor_file_map = {}
         self.file_headers = {}
         self.handles: dict[str, list | None] = {}
@@ -423,7 +431,12 @@ class SafetensorsCollection:
         self.checked_markers = set()
 
         self.tensor_files = []
-        self.add_tensor_files(directory)
+        try:
+            self.add_tensor_files(self.directory, blora=False)
+        except BaseException:
+            if self._blora_view is not None:
+                self._blora_view.cleanup()
+            raise
 
         self.new_tensors = None
         self.deferred_mode = False
@@ -443,8 +456,17 @@ class SafetensorsCollection:
     def add_tensor_files(
         self,
         directory: str,
-        warn_if_override: bool = True
+        warn_if_override: bool = True,
+        *,
+        blora=None,
     ):
+        from ..blora.checkpoint import resolve_model_source
+
+        if blora is None and not self._autoload_blora:
+            blora = False
+        directory, view = resolve_model_source(directory, blora)
+        if view is not None:
+            self._additional_blora_views.append(view)
         # accepts either a directory to scan or a single .safetensors file (e.g. a quantized
         # n-gram table added to a conversion job's collection)
         if directory.endswith(".safetensors") and os.path.isfile(directory):

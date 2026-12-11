@@ -216,6 +216,14 @@ python examples/chat.py -m <input_dir> -mode <prompt_mode>
 python examples/chat.py -h
 ```
 
+## BLoRA sidecars
+
+Place a `*.blora.cbor` patch next to its original SafeTensors shards and load the model as usual. The shared checkpoint loader also recognizes `patch.cbor` and applies the patch when opening the model directory or a shard directly. ExLlamaV3 installs the required CBOR decoder with its standard dependencies.
+
+The loader verifies each patched tensor's layout and SHA-256 against the base weights. Multiple patches targeting the same base compose by XOR, with byte-identical copies applied once. Affected shards are copied to a temporary directory, so loading needs temporary disk space for those shards. The original weights stay intact.
+
+Python callers can pass an explicit patch path as `blora=` or select base weights with `blora=False` on `Config.from_directory` or `SafetensorsCollection`.
+
 ## Architecture support
 
 | Model family                                      | HF architecture                                                               | Multimodal | Notes                 |

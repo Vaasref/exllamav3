@@ -62,6 +62,11 @@ def model_identity(config) -> str:
     """
     h = hashlib.blake2b(digest_size = 16)
     h.update(json.dumps(getattr(config, "config_dict", {}), sort_keys = True, default = str).encode())
+    view = getattr(config, "_blora_view", None)
+    if view is not None:
+        h.update(view.identity)
+    for added in getattr(getattr(config, "stc", None), "_additional_blora_views", ()):
+        h.update(added.identity)
     directory = getattr(config, "directory", None)
     if directory and os.path.isdir(directory):
         for name in sorted(os.listdir(directory)):
